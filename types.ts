@@ -57,6 +57,10 @@ export interface Shift {
   discharges: DischargeEntry[];
   inventoryStart: Record<string, number>;
   inventoryEnd: Record<string, number>;
+  /** Username of whoever started the shift (null for shifts from before this was tracked) */
+  startedBy: string | null;
+  /** Display name of whoever started the shift */
+  startedByName: string | null;
 }
 
 

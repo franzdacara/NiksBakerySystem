@@ -544,3 +544,61 @@ BEGIN
         GRANT SELECT, INSERT ON TABLE activity_logs TO anon, authenticated;
     END IF;
 END $$;
+
+
+-- =====================================================================
+-- 8. ONLY THE PERSON WHO STARTED A SHIFT CAN END IT
+--    Anyone signed in can work in the open shift (sales, production, BO),
+--    but closing it and entering its ending counts are reserved for the
+--    user who started it (shifts.user_id holds their username). An admin
+--    may still do it for them, e.g. if they went home without ending it.
+--    The app shows a warning / error first; this is the safety net for
+--    out-of-date screens and other devices.
+--
+--    Already ran this file before? You can paste just this section.
+-- =====================================================================
+CREATE SCHEMA IF NOT EXISTS private;
+
+CREATE OR REPLACE FUNCTION private.guard_shift_owner() RETURNS TRIGGER
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
+DECLARE
+    raw TEXT := NULLIF(current_setting('request.headers', true), '')::json ->> 'x-session-token';
+    me users%ROWTYPE;
+BEGIN
+    -- Only closing the shift and changing its ending counts are guarded,
+    -- and only for shifts whose starter is known.
+    IF OLD.user_id IS NULL
+       OR (NEW.status IS NOT DISTINCT FROM OLD.status
+           AND NEW.inventory_end IS NOT DISTINCT FROM OLD.inventory_end) THEN
+        RETURN NEW;
+    END IF;
+
+    -- No app session (e.g. the SQL Editor): allowed. App requests without a
+    -- live session never get this far - RLS refuses them.
+    IF raw IS NULL OR raw !~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN
+        RETURN NEW;
+    END IF;
+    SELECT us.* INTO me
+      FROM app_sessions s
+      JOIN users us ON us.id = s.user_id
+     WHERE s.token = raw::uuid
+       AND s.expires_at > NOW()
+       AND us.is_active;
+    IF NOT FOUND THEN
+        RETURN NEW;
+    END IF;
+
+    IF me.username = OLD.user_id OR me.role = 'admin' THEN
+        RETURN NEW;
+    END IF;
+
+    RAISE EXCEPTION 'This shift was started by %. Only they (or an admin) can end it or change its ending counts.',
+        COALESCE(OLD.user_display_name, OLD.user_id);
+END;
+$$;
+REVOKE ALL ON FUNCTION private.guard_shift_owner() FROM PUBLIC;
+
+DROP TRIGGER IF EXISTS trg_guard_shift_owner ON shifts;
+CREATE TRIGGER trg_guard_shift_owner
+    BEFORE UPDATE ON shifts
+    FOR EACH ROW EXECUTE FUNCTION private.guard_shift_owner();

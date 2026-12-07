@@ -52,6 +52,8 @@ interface DbShift {
     closing_cash: number | null;
     inventory_start?: Record<string, number> | null;
     inventory_end?: Record<string, number> | null;
+    user_id?: string | null;           // username of whoever started the shift
+    user_display_name?: string | null;
 }
 
 interface DbProduction {
@@ -212,7 +214,9 @@ const emptyShift = (): Shift => ({
     sales: [],
     discharges: [],
     inventoryStart: {},
-    inventoryEnd: {}
+    inventoryEnd: {},
+    startedBy: null,
+    startedByName: null
 });
 
 const toMs = (iso: string | null | undefined) => (iso ? new Date(iso).getTime() : null);
@@ -470,7 +474,9 @@ export class BakeryStore {
                     sales,
                     discharges,
                     inventoryStart,
-                    inventoryEnd: { ...(dbShift.inventory_end || {}) }
+                    inventoryEnd: { ...(dbShift.inventory_end || {}) },
+                    startedBy: dbShift.user_id || null,
+                    startedByName: dbShift.user_display_name || dbShift.user_id || null
                 };
             }
 
@@ -698,9 +704,12 @@ export class BakeryStore {
             if (openError) throw openError;
             if (open && open.length > 0) {
                 await this.loadFromSupabase(false);
+                const owner = this.shiftStartedByOther ? this.shiftOwnerName : null;
                 Swal.fire({
-                    toast: true, position: 'top', icon: 'info', title: 'A shift is already open',
-                    showConfirmButton: false, timer: 2500
+                    toast: true, position: 'top', icon: 'info',
+                    titleText: owner ? `${owner}'s shift is already open` : 'A shift is already open',
+                    text: owner ? `You've joined it. Only ${owner} can end it.` : undefined,
+                    showConfirmButton: false, timer: owner ? 4000 : 2500
                 });
                 return;
             }
@@ -743,7 +752,9 @@ export class BakeryStore {
                 sales: [],
                 discharges: [],
                 inventoryStart,
-                inventoryEnd: {}
+                inventoryEnd: {},
+                startedBy: this.currentUser?.username || null,
+                startedByName: this.currentUser?.displayName || null
             };
             const units = Object.values(inventoryStart).reduce((a, n) => a + n, 0);
             void this.logActivity('shift', 'start', `Started a new shift with ${units} units in stock`, {
@@ -759,7 +770,41 @@ export class BakeryStore {
         }
     }
 
+    // ==================== SHIFT OWNERSHIP ====================
+    // Anyone signed in can work in the open shift (sales, production, BO), but only the person
+    // who started it can end it and enter its ending counts. An admin may end it for them
+    // (e.g. they went home without ending it). The database enforces the same rule.
+
+    /** Name of whoever started the current shift */
+    get shiftOwnerName(): string | null {
+        return this.shift.startedByName || this.shift.startedBy;
+    }
+
+    /** True while the open shift was started by a different user than the one signed in */
+    get shiftStartedByOther(): boolean {
+        return this.shift.status === ShiftStatus.OPEN
+            && !!this.shift.startedBy
+            && !!this.currentUser
+            && this.shift.startedBy !== this.currentUser.username;
+    }
+
+    /** May the signed-in user end the open shift and enter its ending counts? */
+    get canEndShift(): boolean {
+        return !this.shiftStartedByOther || this.isAdmin;
+    }
+
+    private refuseNotShiftOwner() {
+        const owner = this.shiftOwnerName || 'another user';
+        Swal.fire({
+            icon: 'error',
+            titleText: `This is ${owner}'s shift`,
+            text: `Only ${owner} can end this shift and enter its ending counts.`,
+            confirmButtonColor: '#92400e'
+        });
+    }
+
     prefillEndingInventory() {
+        if (!this.canEndShift) { this.refuseNotShiftOwner(); return; }
         const newInventoryEnd: Record<string, number> = {};
 
         this.items.forEach(item => {
@@ -792,6 +837,11 @@ export class BakeryStore {
     }
 
     async endShift(closingCash: number) {
+        if (!this.canEndShift) { this.refuseNotShiftOwner(); return; }
+        // Ended for someone else (admin)? The report still belongs to the person whose shift it was.
+        const owner = this.shiftStartedByOther
+            ? { username: this.shift.startedBy, name: this.shiftOwnerName }
+            : { username: this.currentUser?.username || null, name: this.currentUser?.displayName || null };
         // The ending counts are saved together with closing the shift
         this.cancelEndingTimer();
         const endedAt = Date.now();
@@ -823,8 +873,9 @@ export class BakeryStore {
 
         // Ending counts typed since the last auto-save were saved together with closing the shift.
         // Logged in the background, in order, without holding up the shift report.
+        const whose = owner.username !== this.currentUser?.username ? `${owner.name}'s shift (as admin)` : 'the shift';
         void this.logEndingCounts(shift.id, shift.inventoryEnd).then(() => this.logActivity('shift', 'end',
-            `Ended the shift: ${totalSoldQty} sold for ${peso(totalSales)}, ${totalProduction} produced, ${totalDischarges} BO`, {
+            `Ended ${whose}: ${totalSoldQty} sold for ${peso(totalSales)}, ${totalProduction} produced, ${totalDischarges} BO`, {
             shiftId: shift.id,
             details: {
                 started: shift.startTime ? new Date(shift.startTime).toISOString() : null,
@@ -838,8 +889,8 @@ export class BakeryStore {
         // Report for historical tracking
         await this.write('shift report', () => supabase!.from('shift_reports').insert({
             shift_id: shift.id,
-            user_id: this.currentUser?.username || null,
-            user_display_name: this.currentUser?.displayName || null,
+            user_id: owner.username,
+            user_display_name: owner.name,
             start_time: shift.startTime ? new Date(shift.startTime).toISOString() : null,
             end_time: new Date(endedAt).toISOString(),
             opening_cash: shift.openingCash,
@@ -1324,6 +1375,7 @@ export class BakeryStore {
     // ==================== INVENTORY ACTIONS ====================
 
     async setEndingInventory(itemId: string, count: number) {
+        if (!this.canEndShift) return; // the sheet is read-only for them; see InventorySheet
         // Remember the value before this round of typing, for the activity log
         if (!this.endingEdits.has(itemId)) this.endingEdits.set(itemId, this.shift.inventoryEnd[itemId]);
         this.shift.inventoryEnd = {

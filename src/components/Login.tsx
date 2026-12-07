@@ -30,6 +30,23 @@ export const Login: React.FC<LoginProps> = ({ store }) => {
                 text: store.loginError || 'Invalid username or password',
                 confirmButtonColor: '#92400e'
             });
+            return;
+        }
+
+        // Someone else's shift is still open: they must be the one to end it
+        if (store.shiftStartedByOther) {
+            const owner = store.shiftOwnerName || 'Another user';
+            const started = store.shift.startTime
+                ? new Date(store.shift.startTime).toLocaleString('en-PH', { timeZone: 'Asia/Manila', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })
+                : null;
+            Swal.fire({
+                icon: 'warning',
+                titleText: `${owner}'s shift is still open`,
+                text: `${owner} started this shift${started ? ` on ${started}` : ''}. You can record sales, production and BO in it, but only ${owner} can end it.`
+                    + (store.isAdmin ? ' As an admin you can end it for them if needed.' : ' Please let them log in and finish their shift.'),
+                confirmButtonText: 'OK, got it',
+                confirmButtonColor: '#92400e'
+            });
         }
     };
 

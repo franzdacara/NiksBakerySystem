@@ -26,6 +26,9 @@ export const InventorySheet: React.FC<InventorySheetProps> = ({ store }) => {
         .filter(row => categoryFilter === 'all' || row.item.category === categoryFilter)
         .filter(row => row.item.name.toLowerCase().includes(search.toLowerCase()));
 
+    // Ending counts belong to whoever started the shift (or an admin acting for them)
+    const readOnly = !store.canEndShift;
+
     const log = <ActivityLogPanel store={store} modules={['inventory']} title="Inventory Sheet activity log" className="mt-6" />;
 
     // While a shift is open and End Shift hasn't been pressed, the sheet is locked
@@ -94,6 +97,19 @@ export const InventorySheet: React.FC<InventorySheetProps> = ({ store }) => {
                     </div>
                 </div>
 
+                {/* Someone else's shift: only they (or an admin) may enter the ending counts */}
+                {store.shiftStartedByOther && (
+                    <div className={`px-6 py-3 border-b text-sm flex items-start gap-3 ${readOnly ? 'bg-red-50 border-red-100 text-red-800' : 'bg-amber-50 border-amber-100 text-amber-900'}`}>
+                        <i className={`fas ${readOnly ? 'fa-lock' : 'fa-user-shield'} mt-0.5`}></i>
+                        <p>
+                            This shift was started by <b>{store.shiftOwnerName}</b>.{' '}
+                            {readOnly
+                                ? <>Only {store.shiftOwnerName} can enter the ending counts and end it. Please let them finish their shift.</>
+                                : <>As an admin you can enter the ending counts and end it for them.</>}
+                        </p>
+                    </div>
+                )}
+
                 <div className="overflow-x-auto">
                     <table className="w-full text-left text-sm">
                         <thead className="bg-stone-100 text-stone-500 font-bold uppercase text-xs">
@@ -142,7 +158,8 @@ export const InventorySheet: React.FC<InventorySheetProps> = ({ store }) => {
                                         <input
                                             type="number"
                                             min="0"
-                                            disabled={shift.status === ShiftStatus.CLOSED}
+                                            disabled={shift.status === ShiftStatus.CLOSED || readOnly}
+                                            title={readOnly ? `Only ${store.shiftOwnerName} can enter ending counts` : undefined}
                                             value={row.end !== undefined ? row.end : ''}
                                             placeholder="-"
                                             onChange={(e) => {

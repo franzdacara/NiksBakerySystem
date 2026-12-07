@@ -46,6 +46,10 @@ const NAV_ITEMS: NavItem[] = [
 
 const SIDEBAR_HIDDEN_KEY = 'niks_sidebar_hidden';
 
+/** For putting names into SweetAlert html/titles */
+const escapeHtml = (s: string) =>
+  s.replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]!));
+
 const FullScreenMessage: React.FC<{ icon: string; title: string; text: string; spinner?: boolean; actions?: React.ReactNode }> = ({ icon, title, text, spinner, actions }) => (
   <div className="min-h-screen flex items-center justify-center bg-[#fdfaf5] p-6">
     <div className="w-full max-w-md text-center">
@@ -150,15 +154,44 @@ const App: React.FC = () => {
     setMenuOpen(false);
   };
 
+  // Only whoever started the shift may end it; an admin may end it for them (with a warning)
+  const shiftOwner = store.shiftOwnerName || 'another user';
+  const othersShift = store.shiftStartedByOther;
+  const shiftStartedAt = shift.startTime
+    ? new Date(shift.startTime).toLocaleString('en-PH', { timeZone: 'Asia/Manila', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })
+    : null;
+
   const shiftButton = isOpen ? (
     <button
       onClick={async () => {
+        let adminOverride = false;
+        if (othersShift) {
+          if (!isAdmin) {
+            Swal.fire({
+              icon: 'error',
+              title: `This is ${escapeHtml(shiftOwner)}'s shift`,
+              html: `<div style="font-size:15px;line-height:1.5">
+                       This shift was started by <b>${escapeHtml(shiftOwner)}</b>${shiftStartedAt ? ` on ${shiftStartedAt}` : ''}.
+                       Only <b>${escapeHtml(shiftOwner)}</b> can end it.<br><br>
+                       Please let ${escapeHtml(shiftOwner)} log in and finish their shift.
+                       <div style="margin-top:12px;font-size:13px;color:#78716c">You can still record sales, production and BO in this shift.</div>
+                     </div>`,
+              confirmButtonText: 'OK',
+              confirmButtonColor: '#92400e'
+            });
+            return;
+          }
+          adminOverride = true;
+        }
+
         if (onSheet) {
           // Step 2: Already on sheet, verify and close
           const result = await Swal.fire({
-            title: 'End Shift?',
-            text: 'Have you verified the ending inventory counts?',
-            icon: 'question',
+            title: adminOverride ? `End ${escapeHtml(shiftOwner)}'s shift?` : 'End Shift?',
+            text: adminOverride
+              ? `You are ending this shift for ${shiftOwner}. Have you verified the ending inventory counts?`
+              : 'Have you verified the ending inventory counts?',
+            icon: adminOverride ? 'warning' : 'question',
             showCancelButton: true,
             confirmButtonColor: '#15803d',
             cancelButtonColor: '#78716c',
@@ -183,16 +216,31 @@ const App: React.FC = () => {
           setActiveTab('sheet');
         } else {
           // Step 1: Redirect to sheet and prefill (this also unlocks the Inventory Sheet)
-          const result = await Swal.fire({
-            title: 'Verify Inventory',
-            text: 'Proceed to verify ending inventory?',
-            icon: 'question',
-            showCancelButton: true,
-            confirmButtonColor: '#92400e',
-            cancelButtonColor: '#78716c',
-            confirmButtonText: 'Yes, Proceed',
-            cancelButtonText: 'Cancel'
-          });
+          const result = await Swal.fire(adminOverride
+            ? {
+              title: `End ${escapeHtml(shiftOwner)}'s shift?`,
+              html: `<div style="font-size:15px;line-height:1.5">
+                       This shift was started by <b>${escapeHtml(shiftOwner)}</b>${shiftStartedAt ? ` on ${shiftStartedAt}` : ''}.
+                       Normally <b>${escapeHtml(shiftOwner)}</b> should finish their own shift.<br><br>
+                       As an admin you can end it for them. You'll verify the ending inventory next.
+                     </div>`,
+              icon: 'warning',
+              showCancelButton: true,
+              confirmButtonColor: '#dc2626',
+              cancelButtonColor: '#78716c',
+              confirmButtonText: `Yes, end it for ${escapeHtml(shiftOwner)}`,
+              cancelButtonText: 'Cancel'
+            }
+            : {
+              title: 'Verify Inventory',
+              text: 'Proceed to verify ending inventory?',
+              icon: 'question',
+              showCancelButton: true,
+              confirmButtonColor: '#92400e',
+              cancelButtonColor: '#78716c',
+              confirmButtonText: 'Yes, Proceed',
+              cancelButtonText: 'Cancel'
+            });
           if (result.isConfirmed) {
             store.prefillEndingInventory();
             setActiveTab('sheet');
@@ -205,8 +253,10 @@ const App: React.FC = () => {
           }
         }
       }}
-      className={`${onSheet ? 'bg-green-700 hover:bg-green-600' : 'bg-amber-800 hover:bg-amber-700'} text-white h-10 sm:h-11 px-4 sm:px-6 text-sm sm:text-base whitespace-nowrap rounded-full font-semibold transition-all shadow-md active:scale-95`}
+      title={othersShift ? (isAdmin ? `Started by ${shiftOwner}. As an admin you can end it for them.` : `Only ${shiftOwner} can end this shift`) : undefined}
+      className={`${othersShift && !isAdmin ? 'bg-stone-500 hover:bg-stone-400' : onSheet ? 'bg-green-700 hover:bg-green-600' : 'bg-amber-800 hover:bg-amber-700'} text-white h-10 sm:h-11 px-4 sm:px-6 text-sm sm:text-base whitespace-nowrap rounded-full font-semibold transition-all shadow-md active:scale-95 flex items-center gap-2`}
     >
+      {othersShift && <i className={`fas ${isAdmin ? 'fa-user-shield' : 'fa-lock'} text-xs`}></i>}
       {onSheet ? 'Confirm End Shift' : 'End Shift'}
     </button>
   ) : (
@@ -303,8 +353,15 @@ const App: React.FC = () => {
             </div>
           )}
           <div className="flex items-center space-x-3 px-4 py-2 bg-stone-800 rounded-lg">
-            <div className={`w-3 h-3 rounded-full ${isOpen ? 'bg-green-500 shadow-[0_0_8px_rgba(34,197,94,0.6)]' : 'bg-red-500'}`}></div>
-            <span className="text-xs font-medium">Shift: {shift.status}</span>
+            <div className={`w-3 h-3 flex-shrink-0 rounded-full ${isOpen ? 'bg-green-500 shadow-[0_0_8px_rgba(34,197,94,0.6)]' : 'bg-red-500'}`}></div>
+            <div className="min-w-0">
+              <span className="block text-xs font-medium">Shift: {shift.status}</span>
+              {isOpen && store.shiftOwnerName && (
+                <span className={`block text-[11px] truncate ${othersShift ? 'text-amber-300' : 'text-stone-400'}`}>
+                  Started by {othersShift ? store.shiftOwnerName : 'you'}
+                </span>
+              )}
+            </div>
           </div>
           <button
             onClick={() => store.logout()}

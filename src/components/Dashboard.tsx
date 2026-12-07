@@ -1,5 +1,6 @@
 import React from 'react';
 import { BakeryStore } from '../models/BakeryStore';
+import { ActivityLogPanel } from './ActivityLogPanel';
 import {
     BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer
 } from 'recharts';
@@ -53,6 +54,9 @@ export const Dashboard: React.FC<DashboardProps> = ({ store }) => {
                     </div>
                 </div>
             </div>
+
+            {/* Everything that happened, across every screen */}
+            <ActivityLogPanel store={store} title="All activity" />
         </div>
     );
 };

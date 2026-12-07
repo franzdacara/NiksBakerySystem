@@ -2,6 +2,7 @@ import Swal from 'sweetalert2';
 import { BakeryItem, Shift, ShiftStatus, ProductionEntry, SaleEntry, DischargeEntry, DischargeReason, UserRole } from '../../types';
 import { INITIAL_ITEMS } from '../../constants';
 import { supabase, setSessionToken } from '../lib/supabase';
+import { peso } from '../lib/format';
 
 /**
  * BakeryStore - the app's data layer.
@@ -147,6 +148,59 @@ export interface ShiftReport {
     createdAt: number;
 }
 
+// ---- Activity log ----
+
+/** Which screen an activity belongs to (each screen shows its own log) */
+export type LogModule = 'sales' | 'production' | 'items' | 'inventory' | 'discharge' | 'shift';
+export type LogAction =
+    | 'add' | 'edit' | 'delete' | 'sale' | 'correct'
+    | 'start' | 'end' | 'prefill' | 'count' | 'reset' | 'download';
+
+export interface ActivityLog {
+    id: string;
+    module: LogModule;
+    action: LogAction;
+    /** Plain-language summary, e.g. "Added 24 PANDESAL to production" */
+    description: string;
+    /** Extra facts: before/after values, order lines, notes, ... */
+    details: Record<string, unknown>;
+    itemId: string | null;
+    shiftId: string | null;
+    username: string | null;
+    userDisplayName: string | null;
+    createdAt: number;
+}
+
+export interface ActivityLogQuery {
+    /** Only these modules (omit for every module) */
+    modules?: LogModule[];
+    /** Only entries at or after this time */
+    since?: number;
+    /** Matches the description or the person's name */
+    search?: string;
+    offset?: number;
+    limit?: number;
+}
+
+interface DbActivityLog {
+    id: string;
+    module: string;
+    action: string;
+    description: string;
+    details: Record<string, unknown> | null;
+    item_id: string | null;
+    shift_id: string | null;
+    username: string | null;
+    user_display_name: string | null;
+    created_at: string;
+}
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** "a, b and c" */
+const listJoin = (parts: string[]) =>
+    parts.length <= 1 ? parts.join('') : `${parts.slice(0, -1).join(', ')} and ${parts[parts.length - 1]}`;
+
 const emptyShift = (): Shift => ({
     id: 'no-shift',
     status: ShiftStatus.CLOSED,
@@ -183,6 +237,8 @@ export class BakeryStore {
     /** Reason the last login attempt failed because of a system problem (not a wrong password) */
     loginError: string | null = null;
     isStartingShift: boolean = false;
+    /** Goes up each time this device adds an activity log entry, so open log panels reload */
+    logVersion: number = 0;
 
     private listeners: Set<Listener> = new Set();
     private sessionToken: string | null = null;
@@ -190,6 +246,10 @@ export class BakeryStore {
     private resyncQueued = false;
     private syncPromise: Promise<void> | null = null;
     private endingTimer: ReturnType<typeof setTimeout> | null = null;
+    /** Ending counts typed since the last save, for the activity log: item -> value before */
+    private endingEdits = new Map<string, number | undefined>();
+    /** Set by the End Shift pre-fill (what it filled in), logged once the counts are saved */
+    private endingPrefilled: { items: number; units: number } | null = null;
 
     constructor() {
         void this.init();
@@ -287,6 +347,8 @@ export class BakeryStore {
         clearToken();
 
         this.cancelEndingTimer();
+        this.endingEdits.clear();
+        this.endingPrefilled = null;
         this.isAuthenticated = false;
         this.currentUser = null;
         this.items = [];
@@ -543,6 +605,83 @@ export class BakeryStore {
         return ok;
     }
 
+    // ==================== ACTIVITY LOG ====================
+
+    private itemName(itemId: string): string {
+        return this.items.find(i => i.id === itemId)?.name ?? 'Unknown item';
+    }
+
+    /**
+     * Add one entry to the activity log. Called only after the action itself was saved, so the
+     * log never lists something that didn't happen. Who did it and the time are stamped by the
+     * database from the session (the values sent here are just a fallback). A failed log write
+     * never blocks or undoes the action itself.
+     */
+    async logActivity(
+        module: LogModule,
+        action: LogAction,
+        description: string,
+        extra: { itemId?: string; shiftId?: string; details?: Record<string, unknown> } = {}
+    ): Promise<void> {
+        if (!supabase || !this.isAuthenticated) return;
+        const shiftId = extra.shiftId ?? this.shift.id;
+        try {
+            const { error } = await supabase.from('activity_logs').insert({
+                module,
+                action,
+                description,
+                details: extra.details ?? {},
+                item_id: extra.itemId && UUID_RE.test(extra.itemId) ? extra.itemId : null,
+                shift_id: UUID_RE.test(shiftId) ? shiftId : null,
+                user_id: this.currentUser?.id ?? null,
+                username: this.currentUser?.username ?? null,
+                user_display_name: this.currentUser?.displayName ?? null
+            });
+            if (error) throw error;
+            this.logVersion++;
+            this.notify();
+        } catch (error) {
+            console.error('Could not write activity log:', error);
+        }
+    }
+
+    /** Activity log entries, newest first. Throws if they can't be loaded. */
+    async fetchActivityLogs(query: ActivityLogQuery = {}): Promise<ActivityLog[]> {
+        if (!supabase) return [];
+        const { modules, since, search, offset = 0, limit = 25 } = query;
+
+        let q = supabase
+            .from('activity_logs')
+            .select('id, module, action, description, details, item_id, shift_id, username, user_display_name, created_at')
+            .order('created_at', { ascending: false })
+            .range(offset, offset + limit - 1);
+        if (modules && modules.length > 0) q = q.in('module', modules);
+        if (since !== undefined) q = q.gte('created_at', new Date(since).toISOString());
+
+        // Anything that isn't a letter or digit becomes a wildcard, so the text is safe to put in
+        // the filter and "toasted/balot" or "pan de coco" still find what they should.
+        const term = (search ?? '').trim().replace(/[^\p{L}\p{N}]+/gu, '*');
+        if (term && term !== '*') {
+            const like = `*${term}*`.replace(/\*+/g, '*');
+            q = q.or(`description.ilike.${like},user_display_name.ilike.${like},username.ilike.${like}`);
+        }
+
+        const { data, error } = await q;
+        if (error) throw error;
+        return (data || []).map((r: DbActivityLog) => ({
+            id: r.id,
+            module: r.module as LogModule,
+            action: r.action as LogAction,
+            description: r.description,
+            details: r.details || {},
+            itemId: r.item_id,
+            shiftId: r.shift_id,
+            username: r.username,
+            userDisplayName: r.user_display_name,
+            createdAt: new Date(r.created_at).getTime()
+        }));
+    }
+
     // ==================== SHIFT ACTIONS ====================
 
     async startShift() {
@@ -606,6 +745,11 @@ export class BakeryStore {
                 inventoryStart,
                 inventoryEnd: {}
             };
+            const units = Object.values(inventoryStart).reduce((a, n) => a + n, 0);
+            void this.logActivity('shift', 'start', `Started a new shift with ${units} units in stock`, {
+                shiftId: newShiftId,
+                details: { beginningStock: units }
+            });
         } catch (error) {
             console.error('Failed to start shift:', error);
             this.reportError('start shift', errMessage(error));
@@ -638,6 +782,11 @@ export class BakeryStore {
         });
 
         this.shift.inventoryEnd = newInventoryEnd;
+        this.endingEdits.clear();      // the prefill replaces anything typed before it
+        this.endingPrefilled = {       // logged once the counts are saved
+            items: Object.keys(newInventoryEnd).length,
+            units: Object.values(newInventoryEnd).reduce((a, n) => a + n, 0)
+        };
         this.notify();
         this.scheduleEndingSave();
     }
@@ -667,7 +816,24 @@ export class BakeryStore {
             closing_cash: closingCash,
             inventory_end: shift.inventoryEnd
         }).eq('id', shift.id));
-        if (!closed) return; // screen is rolled back to the still-open shift; nothing else is written
+        if (!closed) {
+            this.takeEndingEdits(); // those counts weren't saved; the screen reloads what the database holds
+            return; // screen is rolled back to the still-open shift; nothing else is written
+        }
+
+        // Ending counts typed since the last auto-save were saved together with closing the shift.
+        // Logged in the background, in order, without holding up the shift report.
+        void this.logEndingCounts(shift.id, shift.inventoryEnd).then(() => this.logActivity('shift', 'end',
+            `Ended the shift: ${totalSoldQty} sold for ${peso(totalSales)}, ${totalProduction} produced, ${totalDischarges} BO`, {
+            shiftId: shift.id,
+            details: {
+                started: shift.startTime ? new Date(shift.startTime).toISOString() : null,
+                totalSales,
+                totalSold: totalSoldQty,
+                totalProduction,
+                totalBO: totalDischarges
+            }
+        }));
 
         // Report for historical tracking
         await this.write('shift report', () => supabase!.from('shift_reports').insert({
@@ -791,7 +957,7 @@ export class BakeryStore {
         this.shift.production = [...this.shift.production, entry];
         this.notify();
 
-        await this.write('production', () => supabase!.from('productions').insert({
+        const ok = await this.write('production', () => supabase!.from('productions').insert({
             id: entryId,
             shift_id: shiftId,
             item_id: itemId,
@@ -800,6 +966,12 @@ export class BakeryStore {
             user_display_name: this.currentUser?.displayName || null,
             timestamp: new Date(entry.timestamp).toISOString()
         }));
+        if (ok) {
+            const name = this.itemName(itemId);
+            void this.logActivity('production', 'add', `Added ${quantity} ${name} to production`, {
+                itemId, shiftId, details: { item: name, quantity }
+            });
+        }
     }
 
     async updateProduction(entryId: string, newQuantity: number) {
@@ -808,24 +980,46 @@ export class BakeryStore {
             return;
         }
 
+        const before = this.shift.production.find(p => p.id === entryId);
+        const shiftId = this.shift.id;
         this.shift.production = this.shift.production.map(p =>
             p.id === entryId ? { ...p, quantity: newQuantity } : p
         );
         this.notify();
 
-        await this.write('production change', () => supabase!.from('productions')
+        const ok = await this.write('production change', () => supabase!.from('productions')
             .update({ quantity: newQuantity }).eq('id', entryId));
+        if (ok && before && before.quantity !== newQuantity) {
+            const name = this.itemName(before.itemId);
+            void this.logActivity('production', 'edit',
+                `Changed a ${name} production entry from ${before.quantity} to ${newQuantity}`, {
+                itemId: before.itemId,
+                shiftId,
+                details: { item: name, from: before.quantity, to: newQuantity, entryTime: new Date(before.timestamp).toISOString() }
+            });
+        }
     }
 
     async removeProduction(entryId: string) {
+        const before = this.shift.production.find(p => p.id === entryId);
+        const shiftId = this.shift.id;
         this.shift.production = this.shift.production.filter(p => p.id !== entryId);
         this.notify();
 
-        await this.write('production removal', () => supabase!.from('productions').delete().eq('id', entryId));
+        const ok = await this.write('production removal', () => supabase!.from('productions').delete().eq('id', entryId));
+        if (ok && before) {
+            const name = this.itemName(before.itemId);
+            void this.logActivity('production', 'delete', `Deleted a production entry of ${before.quantity} ${name}`, {
+                itemId: before.itemId,
+                shiftId,
+                details: { item: name, quantity: before.quantity, entryTime: new Date(before.timestamp).toISOString() }
+            });
+        }
     }
 
     async setProductionQuantity(itemId: string, quantity: number) {
         const shiftId = this.shift.id;
+        const previous = this.shift.production.filter(p => p.itemId === itemId).reduce((a, p) => a + p.quantity, 0);
         const others = this.shift.production.filter(p => p.itemId !== itemId);
         let entry: ProductionEntry | null = null;
         if (quantity > 0) entry = { id: crypto.randomUUID(), itemId, quantity, timestamp: Date.now() };
@@ -835,9 +1029,10 @@ export class BakeryStore {
 
         const cleared = await this.write('production', () => supabase!.from('productions')
             .delete().eq('shift_id', shiftId).eq('item_id', itemId));
+        let saved = cleared;
         if (cleared && entry) {
             const e = entry;
-            await this.write('production', () => supabase!.from('productions').insert({
+            saved = await this.write('production', () => supabase!.from('productions').insert({
                 id: e.id,
                 shift_id: shiftId,
                 item_id: itemId,
@@ -847,28 +1042,85 @@ export class BakeryStore {
                 timestamp: new Date(e.timestamp).toISOString()
             }));
         }
+        if (saved && previous !== quantity) {
+            const name = this.itemName(itemId);
+            void this.logActivity('production', 'edit', `Set ${name} production total from ${previous} to ${quantity}`, {
+                itemId, shiftId, details: { item: name, from: previous, to: quantity }
+            });
+        }
     }
 
     // ==================== SALES ACTIONS ====================
 
-    async addSale(itemId: string, quantity: number) {
+    /** Record one sale line. Returns whether it was saved. Logs it unless `log` is false. */
+    async addSale(itemId: string, quantity: number, log: boolean = true): Promise<boolean> {
         const entryId = crypto.randomUUID();
         const entry: SaleEntry = { id: entryId, itemId, quantity, timestamp: Date.now() };
         const shiftId = this.shift.id;
         this.shift.sales = [...this.shift.sales, entry];
         this.notify();
 
-        await this.write('sale', () => supabase!.from('sales').insert({
+        const ok = await this.write('sale', () => supabase!.from('sales').insert({
             id: entryId,
             shift_id: shiftId,
             item_id: itemId,
             quantity,
             timestamp: new Date(entry.timestamp).toISOString()
         }));
+        if (ok && log) {
+            const item = this.items.find(i => i.id === itemId);
+            const name = item?.name ?? 'Unknown item';
+            const amount = quantity * (item?.sellingPrice ?? 0);
+            void this.logActivity('sales', 'sale', `Sold ${quantity} × ${name} for ${peso(amount)}`, {
+                itemId, shiftId, details: { item: name, quantity, amount }
+            });
+        }
+        return ok;
+    }
+
+    /**
+     * Ring up a whole order from the Counter: one sale row per line, and ONE activity log entry
+     * for the order. `payment` is the cash received and change given, when it was entered.
+     * Returns whether every line was saved.
+     */
+    async addOrder(
+        lines: { itemId: string; quantity: number }[],
+        payment?: { received: number; change: number }
+    ): Promise<boolean> {
+        const shiftId = this.shift.id;
+        const saved: { itemId: string; quantity: number }[] = [];
+        for (const line of lines) {
+            if (await this.addSale(line.itemId, line.quantity, false)) saved.push(line);
+        }
+        if (saved.length === 0) return false;
+
+        const rows = saved.map(l => {
+            const item = this.items.find(i => i.id === l.itemId);
+            const price = item?.sellingPrice ?? 0;
+            return { item: item?.name ?? 'Unknown item', quantity: l.quantity, price, amount: price * l.quantity };
+        });
+        const total = rows.reduce((a, r) => a + r.amount, 0);
+        const units = rows.reduce((a, r) => a + r.quantity, 0);
+        let description = `Sold ${listJoin(rows.map(r => `${r.quantity} × ${r.item}`))} for ${peso(total)}`;
+        if (payment) description += ` (received ${peso(payment.received)}, change ${peso(payment.change)})`;
+
+        void this.logActivity('sales', 'sale', description, {
+            itemId: saved.length === 1 ? saved[0].itemId : undefined,
+            shiftId,
+            details: {
+                lines: rows,
+                units,
+                total,
+                ...(payment ? { received: payment.received, change: payment.change } : {}),
+                ...(saved.length < lines.length ? { notSaved: lines.length - saved.length } : {})
+            }
+        });
+        return saved.length === lines.length;
     }
 
     async setSalesQuantity(itemId: string, quantity: number) {
         const shiftId = this.shift.id;
+        const previous = this.shift.sales.filter(s => s.itemId === itemId).reduce((a, s) => a + s.quantity, 0);
         const others = this.shift.sales.filter(s => s.itemId !== itemId);
         let entry: SaleEntry | null = null;
         if (quantity > 0) entry = { id: crypto.randomUUID(), itemId, quantity, timestamp: Date.now() };
@@ -878,15 +1130,25 @@ export class BakeryStore {
 
         const cleared = await this.write('sale correction', () => supabase!.from('sales')
             .delete().eq('shift_id', shiftId).eq('item_id', itemId));
+        let saved = cleared;
         if (cleared && entry) {
             const e = entry;
-            await this.write('sale correction', () => supabase!.from('sales').insert({
+            saved = await this.write('sale correction', () => supabase!.from('sales').insert({
                 id: e.id,
                 shift_id: shiftId,
                 item_id: itemId,
                 quantity: e.quantity,
                 timestamp: new Date(e.timestamp).toISOString()
             }));
+        }
+        if (saved && previous !== quantity) {
+            const name = this.itemName(itemId);
+            void this.logActivity('sales', 'correct',
+                quantity === 0
+                    ? `Removed all ${name} sales from the shift (was ${previous})`
+                    : `Corrected ${name} sold count from ${previous} to ${quantity}`, {
+                itemId, shiftId, details: { item: name, from: previous, to: quantity }
+            });
         }
     }
 
@@ -899,7 +1161,7 @@ export class BakeryStore {
         this.shift.discharges = [...this.shift.discharges, entry];
         this.notify();
 
-        await this.write('discharge', () => supabase!.from('discharges').insert({
+        const ok = await this.write('discharge', () => supabase!.from('discharges').insert({
             id: entryId,
             shift_id: shiftId,
             item_id: itemId,
@@ -908,13 +1170,36 @@ export class BakeryStore {
             notes: notes || null,
             timestamp: new Date(entry.timestamp).toISOString()
         }));
+        if (ok) {
+            const name = this.itemName(itemId);
+            void this.logActivity('discharge', 'add',
+                `Recorded BO: ${quantity} ${name} (${reason})${notes ? ` - "${notes}"` : ''}`, {
+                itemId, shiftId, details: { item: name, quantity, reason, notes: notes || null }
+            });
+        }
     }
 
     async removeDischarge(id: string) {
+        const before = this.shift.discharges.find(d => d.id === id);
+        const shiftId = this.shift.id;
         this.shift.discharges = this.shift.discharges.filter(d => d.id !== id);
         this.notify();
 
-        await this.write('discharge removal', () => supabase!.from('discharges').delete().eq('id', id));
+        const ok = await this.write('discharge removal', () => supabase!.from('discharges').delete().eq('id', id));
+        if (ok && before) {
+            const name = this.itemName(before.itemId);
+            void this.logActivity('discharge', 'delete', `Removed BO entry: ${before.quantity} ${name} (${before.reason})`, {
+                itemId: before.itemId,
+                shiftId,
+                details: {
+                    item: name,
+                    quantity: before.quantity,
+                    reason: before.reason,
+                    notes: before.notes || null,
+                    entryTime: new Date(before.timestamp).toISOString()
+                }
+            });
+        }
     }
 
     // ==================== ITEM ACTIONS ====================
@@ -923,7 +1208,7 @@ export class BakeryStore {
         this.items = [...this.items, item];
         this.notify();
 
-        await this.write('new item', () => supabase!.from('items').insert({
+        const ok = await this.write('new item', () => supabase!.from('items').insert({
             id: item.id,
             name: item.name,
             category: item.category,
@@ -931,26 +1216,58 @@ export class BakeryStore {
             cost_price: item.costPrice,
             selling_price: item.sellingPrice
         }));
+        if (ok) {
+            void this.logActivity('items', 'add',
+                `Added new item ${item.name} (${item.category}, ${peso(item.sellingPrice)} per ${item.unit})`, {
+                itemId: item.id,
+                details: { item: item.name, category: item.category, unit: item.unit, cost: item.costPrice, price: item.sellingPrice }
+            });
+        }
     }
 
     async updateItem(updatedItem: BakeryItem) {
+        const before = this.items.find(i => i.id === updatedItem.id);
         this.items = this.items.map(i => i.id === updatedItem.id ? updatedItem : i);
         this.notify();
 
-        await this.write('item change', () => supabase!.from('items').update({
+        const ok = await this.write('item change', () => supabase!.from('items').update({
             name: updatedItem.name,
             category: updatedItem.category,
             unit: updatedItem.unit,
             cost_price: updatedItem.costPrice,
             selling_price: updatedItem.sellingPrice
         }).eq('id', updatedItem.id));
+        if (!ok || !before) return;
+
+        // Only what actually changed, e.g. "price ₱5.00 → ₱6.00"
+        const changes: { field: string; from: string; to: string }[] = [];
+        const diff = (field: string, from: string, to: string) => { if (from !== to) changes.push({ field, from, to }); };
+        diff('name', before.name, updatedItem.name);
+        diff('category', before.category, updatedItem.category);
+        diff('unit', before.unit, updatedItem.unit);
+        diff('cost', peso(before.costPrice), peso(updatedItem.costPrice));
+        diff('price', peso(before.sellingPrice), peso(updatedItem.sellingPrice));
+        if (changes.length === 0) return;
+
+        void this.logActivity('items', 'edit',
+            `Edited ${before.name}: ${changes.map(c => `${c.field} ${c.from} → ${c.to}`).join(', ')}`, {
+            itemId: updatedItem.id,
+            details: { item: updatedItem.name, changes }
+        });
     }
 
     async deleteItem(itemId: string) {
+        const before = this.items.find(i => i.id === itemId);
         this.items = this.items.filter(i => i.id !== itemId);
         this.notify();
 
-        await this.write('item removal', () => supabase!.from('items').delete().eq('id', itemId));
+        const ok = await this.write('item removal', () => supabase!.from('items').delete().eq('id', itemId));
+        if (ok && before) {
+            void this.logActivity('items', 'delete', `Deleted item ${before.name}`, {
+                itemId,
+                details: { item: before.name, category: before.category, unit: before.unit, cost: before.costPrice, price: before.sellingPrice }
+            });
+        }
     }
 
     /**
@@ -986,7 +1303,7 @@ export class BakeryStore {
         const NIL_UUID = '00000000-0000-0000-0000-000000000000';
         const cleared = await this.write('catalog reset', () => supabase!.from('items').delete().neq('id', NIL_UUID));
         if (cleared) {
-            await this.write('catalog reset', () => supabase!.from('items').insert(fresh.map(item => ({
+            const restored = await this.write('catalog reset', () => supabase!.from('items').insert(fresh.map(item => ({
                 id: item.id,
                 name: item.name,
                 category: item.category,
@@ -994,6 +1311,12 @@ export class BakeryStore {
                 cost_price: item.costPrice,
                 selling_price: item.sellingPrice
             }))));
+            void this.logActivity('items', 'reset',
+                restored
+                    ? `Reset the catalog: deleted every item with its history and restored the ${fresh.length} default items`
+                    : 'Reset the catalog: deleted every item with its history (restoring the default items failed)', {
+                details: { restoredItems: restored ? fresh.length : 0 }
+            });
             await this.sync(); // stock rows / history were cleared with the old items
         }
     }
@@ -1001,6 +1324,8 @@ export class BakeryStore {
     // ==================== INVENTORY ACTIONS ====================
 
     async setEndingInventory(itemId: string, count: number) {
+        // Remember the value before this round of typing, for the activity log
+        if (!this.endingEdits.has(itemId)) this.endingEdits.set(itemId, this.shift.inventoryEnd[itemId]);
         this.shift.inventoryEnd = {
             ...this.shift.inventoryEnd,
             [itemId]: count
@@ -1024,11 +1349,48 @@ export class BakeryStore {
         this.endingTimer = setTimeout(async () => {
             this.endingTimer = null;
             const { id, inventoryEnd } = this.shift;
-            await this.write('ending inventory', () => supabase!.from('shifts')
+            const pending = this.takeEndingEdits(); // anything typed while saving waits for the next save
+            const ok = await this.write('ending inventory', () => supabase!.from('shifts')
                 .update({ inventory_end: inventoryEnd }).eq('id', id));
+            if (ok) void this.logEndingCounts(id, inventoryEnd, pending);
             this.pendingWrites--;
             this.runQueuedSync();
         }, 600);
+    }
+
+    /** Takes (and clears) the ending-count changes waiting to be logged */
+    private takeEndingEdits() {
+        const pending = { edits: new Map(this.endingEdits), prefilled: this.endingPrefilled };
+        this.endingEdits.clear();
+        this.endingPrefilled = null;
+        return pending;
+    }
+
+    /** Log saved ending counts: the End Shift pre-fill, then any counts changed by hand */
+    private async logEndingCounts(
+        shiftId: string,
+        counts: Record<string, number>,
+        pending: { edits: Map<string, number | undefined>; prefilled: { items: number; units: number } | null } = this.takeEndingEdits()
+    ) {
+        if (pending.prefilled) {
+            const { items, units } = pending.prefilled;
+            await this.logActivity('inventory', 'prefill',
+                `Started End Shift: ending counts pre-filled from today's records for ${items} items (${units} units)`, {
+                shiftId, details: { items, units }
+            });
+        }
+
+        const changed = [...pending.edits].filter(([itemId, from]) => from !== counts[itemId]);
+        if (changed.length === 0) return;
+        const changes = changed.map(([itemId, from]) => ({ item: this.itemName(itemId), from: from ?? null, to: counts[itemId] ?? null }));
+        const shown = changes.slice(0, 5).map(c => `${c.item} ${c.from ?? '-'} → ${c.to ?? '-'}`).join(', ');
+        const more = changes.length > 5 ? ` and ${changes.length - 5} more` : '';
+        await this.logActivity('inventory', 'count',
+            `Changed ending count${changes.length === 1 ? '' : 's'}: ${shown}${more}`, {
+            itemId: changed.length === 1 ? changed[0][0] : undefined,
+            shiftId,
+            details: { changes }
+        });
     }
 
     private cancelEndingTimer() {

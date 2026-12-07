@@ -3,6 +3,7 @@ import Swal from 'sweetalert2';
 import { BakeryStore } from '../models/BakeryStore';
 import { BakeryItem } from '../../types';
 import { peso, CATEGORY_ICONS, LOW_STOCK } from '../lib/format';
+import { ActivityLogPanel } from './ActivityLogPanel';
 
 interface InventoryManagerProps {
     store: BakeryStore;
@@ -397,6 +398,8 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({ store }) => 
                     <button onClick={handleReset} className="h-10 px-4 rounded-xl border border-red-200 text-red-600 font-bold hover:bg-red-50 active:scale-95 transition flex-shrink-0">Reset catalog…</button>
                 </div>
             </details>
+
+            <ActivityLogPanel store={store} modules={['items']} title="Items Library activity log" />
 
             {/* Mobile: always-reachable Add button */}
             <button

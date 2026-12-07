@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { BakeryStore } from '../models/BakeryStore';
 import { ShiftStatus } from '../../types';
+import { ActivityLogPanel } from './ActivityLogPanel';
 
 interface InventorySheetProps {
     store: BakeryStore;
@@ -25,6 +26,8 @@ export const InventorySheet: React.FC<InventorySheetProps> = ({ store }) => {
         .filter(row => categoryFilter === 'all' || row.item.category === categoryFilter)
         .filter(row => row.item.name.toLowerCase().includes(search.toLowerCase()));
 
+    const log = <ActivityLogPanel store={store} modules={['inventory']} title="Inventory Sheet activity log" className="mt-6" />;
+
     // While a shift is open and End Shift hasn't been pressed, the sheet is locked
     if (store.inventorySheetLocked) {
         return (
@@ -39,6 +42,7 @@ export const InventorySheet: React.FC<InventorySheetProps> = ({ store }) => {
                         top of the page, then review the ending counts and confirm.
                     </p>
                 </div>
+                {log}
             </div>
         );
     }
@@ -197,6 +201,7 @@ export const InventorySheet: React.FC<InventorySheetProps> = ({ store }) => {
                     </table>
                 </div>
             </div>
+            {log}
         </div>
     );
 };

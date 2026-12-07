@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import { BakeryStore, ShiftReport } from '../models/BakeryStore';
+import { ActivityLogPanel } from './ActivityLogPanel';
 
 interface ShiftReportsPanelProps {
     store: BakeryStore;
@@ -166,6 +167,12 @@ export const ShiftReportsPanel: React.FC<ShiftReportsPanelProps> = ({ store }) =
         // Save
         const fileName = `ShiftReport_${report.userDisplayName || 'Unknown'}_${formatDate(report.startTime).replace(/\s/g, '')}.pdf`;
         doc.save(fileName);
+
+        void store.logActivity('shift', 'download',
+            `Downloaded the shift report of ${report.userDisplayName || 'Unknown'} for ${formatDate(report.startTime)} (${formatTime(report.startTime)} - ${formatTime(report.endTime)})`, {
+            shiftId: report.shiftId,
+            details: { file: fileName, totalSales: report.totalSales, totalSold: report.totalSoldQty }
+        });
     };
 
     if (loading) {
@@ -281,6 +288,8 @@ export const ShiftReportsPanel: React.FC<ShiftReportsPanelProps> = ({ store }) =
                     )}
                 </div>
             </div>
+
+            <ActivityLogPanel store={store} modules={['shift']} title="Shift activity log" className="mt-6" />
         </div>
     );
 };

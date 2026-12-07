@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { BakeryStore } from '../models/BakeryStore';
 import { DischargeReason, ShiftStatus } from '../../types';
+import { ActivityLogPanel } from './ActivityLogPanel';
 
 interface DischargePanelProps {
     store: BakeryStore;
@@ -243,6 +244,8 @@ export const DischargePanel: React.FC<DischargePanelProps> = ({ store }) => {
                     </table>
                 </div>
             </div>
+
+            <ActivityLogPanel store={store} modules={['discharge']} title="BO / Discharge activity log" />
         </div>
     );
 };

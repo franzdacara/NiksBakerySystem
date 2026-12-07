@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { BakeryStore } from '../models/BakeryStore';
 import { ShiftStatus, ProductionEntry } from '../../types';
+import { ActivityLogPanel } from './ActivityLogPanel';
 
 interface ProductionPanelProps {
     store: BakeryStore;
@@ -220,6 +221,8 @@ export const ProductionPanel: React.FC<ProductionPanelProps> = ({ store }) => {
                     </div>
                 )}
             </div>
+
+            <ActivityLogPanel store={store} modules={['production']} title="Production activity log" className="mt-6" />
 
             {/* Add Production Modal */}
             {editingItem && (

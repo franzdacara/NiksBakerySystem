@@ -3,6 +3,7 @@ import { Area, AreaChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YA
 import { BakeryStore, SaleRecord } from '../models/BakeryStore';
 import { isSupabaseConfigured } from '../lib/supabase';
 import { peso, pesoShort, manilaDay, CATEGORY_ICONS, LOW_STOCK } from '../lib/format';
+import { ActivityLogPanel } from './ActivityLogPanel';
 
 interface AdminDashboardProps {
     store: BakeryStore;
@@ -396,6 +397,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ store }) => {
                     </ul>
                 )}
             </Card>
+
+            {/* Who did what, across every screen */}
+            <ActivityLogPanel store={store} title="All activity" />
 
             <p className="text-xs text-stone-400 text-center px-4">
                 Revenue uses the price recorded at sale time when available, otherwise the item's current selling price.

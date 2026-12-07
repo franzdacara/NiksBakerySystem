@@ -459,3 +459,88 @@ CREATE INDEX IF NOT EXISTS idx_sales_item_id         ON sales(item_id);
 CREATE INDEX IF NOT EXISTS idx_sales_timestamp       ON sales(timestamp DESC);
 CREATE INDEX IF NOT EXISTS idx_discharges_shift_id   ON discharges(shift_id);
 CREATE INDEX IF NOT EXISTS idx_shift_reports_end_time ON shift_reports(end_time DESC);
+
+
+-- =====================================================================
+-- 7. ACTIVITY LOGS (who did what, and when)
+--    Each module's "Activity log" panel reads this table. The app adds one
+--    row per action: production added / edited / deleted, sale completed or
+--    corrected, BO recorded, item added / edited, ending counts entered,
+--    shift started / ended, report downloaded, ...
+--
+--    WHO and WHEN are stamped here in the database from the session token,
+--    so a browser can't write an entry in someone else's name or backdate
+--    it. Entries can be added and read through the app, never changed or
+--    deleted (no UPDATE / DELETE policy).
+--
+--    Already ran this file before? You can paste just this section.
+-- =====================================================================
+CREATE TABLE IF NOT EXISTS activity_logs (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    module VARCHAR(20) NOT NULL,                  -- sales | production | items | inventory | discharge | shift
+    action VARCHAR(20) NOT NULL,                  -- add | edit | delete | sale | correct | start | end | ...
+    description TEXT NOT NULL,                    -- plain-language summary shown in the log
+    details JSONB NOT NULL DEFAULT '{}'::jsonb,   -- extra facts: before/after values, order lines, notes
+    item_id UUID,                                 -- no foreign key: the log outlives deleted items
+    shift_id UUID,
+    user_id UUID,
+    username VARCHAR(50),
+    user_display_name VARCHAR(100),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_activity_logs_created        ON activity_logs(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_activity_logs_module_created ON activity_logs(module, created_at DESC);
+
+CREATE SCHEMA IF NOT EXISTS private;
+
+-- Fills in the signed-in user and the server time on every new entry.
+CREATE OR REPLACE FUNCTION private.stamp_activity_log() RETURNS TRIGGER
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
+DECLARE
+    raw TEXT := NULLIF(current_setting('request.headers', true), '')::json ->> 'x-session-token';
+    u users%ROWTYPE;
+BEGIN
+    IF raw ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN
+        SELECT us.* INTO u
+          FROM app_sessions s
+          JOIN users us ON us.id = s.user_id
+         WHERE s.token = raw::uuid
+           AND s.expires_at > NOW()
+           AND us.is_active;
+        IF FOUND THEN
+            NEW.user_id           := u.id;
+            NEW.username          := u.username;
+            NEW.user_display_name := u.display_name;
+            NEW.created_at        := NOW();
+        END IF;
+    END IF;
+    -- No session (e.g. typed into the SQL Editor): keep what was given.
+    -- Requests through the app without a valid session are refused by RLS below.
+    RETURN NEW;
+END;
+$$;
+REVOKE ALL ON FUNCTION private.stamp_activity_log() FROM PUBLIC;
+
+DROP TRIGGER IF EXISTS trg_stamp_activity_log ON activity_logs;
+CREATE TRIGGER trg_stamp_activity_log
+    BEFORE INSERT ON activity_logs
+    FOR EACH ROW EXECUTE FUNCTION private.stamp_activity_log();
+
+ALTER TABLE activity_logs ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "Signed-in app users read" ON activity_logs;
+CREATE POLICY "Signed-in app users read" ON activity_logs FOR SELECT
+    USING ((SELECT private.has_valid_session()));
+
+DROP POLICY IF EXISTS "Signed-in app users add" ON activity_logs;
+CREATE POLICY "Signed-in app users add" ON activity_logs FOR INSERT
+    WITH CHECK ((SELECT private.has_valid_session()));
+
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN
+        REVOKE ALL ON TABLE activity_logs FROM anon, authenticated;
+        GRANT SELECT, INSERT ON TABLE activity_logs TO anon, authenticated;
+    END IF;
+END $$;

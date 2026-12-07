@@ -4,6 +4,7 @@ import { BakeryStore } from '../models/BakeryStore';
 import { ShiftStatus, BakeryItem } from '../../types';
 import { supabase } from '../lib/supabase';
 import { peso, CATEGORY_ICONS, LOW_STOCK } from '../lib/format';
+import { ActivityLogPanel } from './ActivityLogPanel';
 
 interface SalesPosProps {
     store: BakeryStore;
@@ -246,9 +247,11 @@ export const SalesPos: React.FC<SalesPosProps> = ({ store, sidebarHidden = false
 
         setSubmitting(true);
         try {
-            for (const line of cartLines) {
-                await store.addSale(line.item.id, line.qty);
-            }
+            // One sale row per line, one activity log entry for the whole order
+            await store.addOrder(
+                cartLines.map(l => ({ itemId: l.item.id, quantity: l.qty })),
+                hasTender ? { received: tenderedNum, change: changeDue } : undefined
+            );
             const total = cartTotal;
             const units = cartUnits;
             const paid = hasTender ? tenderedNum : null;
@@ -506,264 +509,268 @@ export const SalesPos: React.FC<SalesPosProps> = ({ store, sidebarHidden = false
     const pickerAvail = picker ? pickerMax(picker) : 0;
 
     return (
-        <div className="max-w-7xl mx-auto lg:h-[calc(100vh-10rem)] flex flex-col lg:flex-row gap-4 lg:gap-6 pb-28 lg:pb-0">
+        <div className="max-w-7xl mx-auto pb-28 lg:pb-0">
+            <div className="lg:h-[calc(100vh-10rem)] flex flex-col lg:flex-row gap-4 lg:gap-6">
 
-            {/* ============ Catalog ============ */}
-            <section className="flex-1 min-w-0 bg-white rounded-2xl shadow-sm border border-stone-200 flex flex-col overflow-hidden">
-                <div className="p-3 sm:p-4 border-b border-stone-200 bg-stone-50 space-y-3">
-                    <div>
-                        <div className="flex gap-2">
-                            <div className="relative flex-1 min-w-0">
-                                <i className="fas fa-search absolute left-4 top-1/2 -translate-y-1/2 text-stone-400"></i>
-                                <input
-                                    type="search"
-                                    inputMode="search"
-                                    placeholder="Search products…"
-                                    value={search}
-                                    onChange={e => setSearch(e.target.value)}
-                                    className="w-full h-12 pl-11 pr-4 text-base bg-white border border-stone-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-amber-500/40 focus:border-amber-500"
-                                />
+                {/* ============ Catalog ============ */}
+                <section className="flex-1 min-w-0 bg-white rounded-2xl shadow-sm border border-stone-200 flex flex-col overflow-hidden">
+                    <div className="p-3 sm:p-4 border-b border-stone-200 bg-stone-50 space-y-3">
+                        <div>
+                            <div className="flex gap-2">
+                                <div className="relative flex-1 min-w-0">
+                                    <i className="fas fa-search absolute left-4 top-1/2 -translate-y-1/2 text-stone-400"></i>
+                                    <input
+                                        type="search"
+                                        inputMode="search"
+                                        placeholder="Search products…"
+                                        value={search}
+                                        onChange={e => setSearch(e.target.value)}
+                                        className="w-full h-12 pl-11 pr-4 text-base bg-white border border-stone-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-amber-500/40 focus:border-amber-500"
+                                    />
+                                </div>
+                                <button
+                                    onClick={() => refreshAll()}
+                                    disabled={refreshing || submitting}
+                                    aria-label="Refresh stock"
+                                    title="Refresh stock"
+                                    className="h-12 px-4 flex-shrink-0 rounded-xl bg-white border border-stone-200 text-stone-600 font-bold hover:bg-stone-100 active:scale-95 transition disabled:opacity-60 flex items-center gap-2"
+                                >
+                                    <i className={`fas fa-rotate ${refreshing ? 'fa-spin' : ''}`}></i>
+                                    <span className="hidden sm:inline">Refresh</span>
+                                </button>
                             </div>
-                            <button
-                                onClick={() => refreshAll()}
-                                disabled={refreshing || submitting}
-                                aria-label="Refresh stock"
-                                title="Refresh stock"
-                                className="h-12 px-4 flex-shrink-0 rounded-xl bg-white border border-stone-200 text-stone-600 font-bold hover:bg-stone-100 active:scale-95 transition disabled:opacity-60 flex items-center gap-2"
-                            >
-                                <i className={`fas fa-rotate ${refreshing ? 'fa-spin' : ''}`}></i>
-                                <span className="hidden sm:inline">Refresh</span>
-                            </button>
+                            {supabase && (
+                                <p className="mt-1.5 px-1 text-[11px] text-stone-400">
+                                    {refreshing
+                                        ? 'Updating stock…'
+                                        : lastUpdated
+                                            ? `Stock updated ${new Date(lastUpdated).toLocaleTimeString('en-PH', { timeZone: 'Asia/Manila', hour: 'numeric', minute: '2-digit', second: '2-digit' })} · refreshes automatically`
+                                            : 'Loading stock…'}
+                                </p>
+                            )}
                         </div>
-                        {supabase && (
-                            <p className="mt-1.5 px-1 text-[11px] text-stone-400">
-                                {refreshing
-                                    ? 'Updating stock…'
-                                    : lastUpdated
-                                        ? `Stock updated ${new Date(lastUpdated).toLocaleTimeString('en-PH', { timeZone: 'Asia/Manila', hour: 'numeric', minute: '2-digit', second: '2-digit' })} · refreshes automatically`
-                                        : 'Loading stock…'}
-                            </p>
-                        )}
-                    </div>
-                    <div className="flex gap-2 overflow-x-auto -mx-3 px-3 sm:mx-0 sm:px-0 pb-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-                        <button
-                            onClick={toggleInStockOnly}
-                            role="switch"
-                            aria-checked={inStockOnly}
-                            title={inStockOnly ? 'Showing only products with stock' : 'Hide out-of-stock products'}
-                            className={`flex-shrink-0 h-10 px-4 rounded-full text-sm font-bold transition active:scale-95 flex items-center gap-2 ${inStockOnly
-                                ? 'bg-green-700 text-white shadow'
-                                : 'bg-white border border-stone-200 text-stone-600 hover:bg-stone-100'}`}
-                        >
-                            <i className={`fas ${inStockOnly ? 'fa-circle-check' : 'fa-filter'}`}></i>
-                            In stock only
-                        </button>
-                        <span className="flex-shrink-0 w-px h-6 self-center bg-stone-200" aria-hidden="true"></span>
-                        {categories.map(cat => (
+                        <div className="flex gap-2 overflow-x-auto -mx-3 px-3 sm:mx-0 sm:px-0 pb-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
                             <button
-                                key={cat}
-                                onClick={() => setCategory(cat)}
-                                className={`flex-shrink-0 h-10 px-4 rounded-full text-sm font-bold transition active:scale-95 ${category === cat
-                                    ? 'bg-amber-800 text-white shadow'
+                                onClick={toggleInStockOnly}
+                                role="switch"
+                                aria-checked={inStockOnly}
+                                title={inStockOnly ? 'Showing only products with stock' : 'Hide out-of-stock products'}
+                                className={`flex-shrink-0 h-10 px-4 rounded-full text-sm font-bold transition active:scale-95 flex items-center gap-2 ${inStockOnly
+                                    ? 'bg-green-700 text-white shadow'
                                     : 'bg-white border border-stone-200 text-stone-600 hover:bg-stone-100'}`}
                             >
-                                {cat === 'all' ? 'All' : cat}
+                                <i className={`fas ${inStockOnly ? 'fa-circle-check' : 'fa-filter'}`}></i>
+                                In stock only
                             </button>
-                        ))}
-                    </div>
-                </div>
-
-                {!isOpen && (
-                    <div className="mx-3 sm:mx-4 mt-3 p-4 rounded-2xl bg-red-50 border border-red-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                        <div className="flex items-start gap-3">
-                            <i className="fas fa-lock text-red-400 mt-1"></i>
-                            <div>
-                                <p className="font-bold text-red-800">Shift is closed</p>
-                                <p className="text-sm text-red-600">Start a new shift to begin taking orders.</p>
-                            </div>
+                            <span className="flex-shrink-0 w-px h-6 self-center bg-stone-200" aria-hidden="true"></span>
+                            {categories.map(cat => (
+                                <button
+                                    key={cat}
+                                    onClick={() => setCategory(cat)}
+                                    className={`flex-shrink-0 h-10 px-4 rounded-full text-sm font-bold transition active:scale-95 ${category === cat
+                                        ? 'bg-amber-800 text-white shadow'
+                                        : 'bg-white border border-stone-200 text-stone-600 hover:bg-stone-100'}`}
+                                >
+                                    {cat === 'all' ? 'All' : cat}
+                                </button>
+                            ))}
                         </div>
+                    </div>
+
+                    {!isOpen && (
+                        <div className="mx-3 sm:mx-4 mt-3 p-4 rounded-2xl bg-red-50 border border-red-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                            <div className="flex items-start gap-3">
+                                <i className="fas fa-lock text-red-400 mt-1"></i>
+                                <div>
+                                    <p className="font-bold text-red-800">Shift is closed</p>
+                                    <p className="text-sm text-red-600">Start a new shift to begin taking orders.</p>
+                                </div>
+                            </div>
+                            <button
+                                onClick={() => store.startShift()}
+                                disabled={store.isStartingShift}
+                                className="h-11 px-5 rounded-xl bg-green-700 hover:bg-green-600 text-white font-bold disabled:opacity-50 active:scale-95 transition"
+                            >
+                                {store.isStartingShift ? 'Starting…' : 'Start Shift'}
+                            </button>
+                        </div>
+                    )}
+
+                    <div className="flex-1 min-h-0 overflow-y-auto p-3 sm:p-4">
+                        <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-4 gap-3">
+                            {visibleItems.map(item => {
+                                const avail = getAvailable(item.id);
+                                const outOfStock = avail !== null && avail <= 0;
+                                const inCart = cart[item.id] || 0;
+                                return (
+                                    <button
+                                        key={item.id}
+                                        onClick={() => openPicker(item, 'cart')}
+                                        disabled={!isOpen || outOfStock || avail === null}
+                                        className={`relative flex flex-col items-center justify-between text-center p-3 min-h-[8.5rem] rounded-2xl border transition active:scale-95 ${inCart > 0
+                                            ? 'bg-amber-50 border-amber-400 ring-2 ring-amber-300/50'
+                                            : outOfStock
+                                                ? 'bg-stone-100 border-stone-200 opacity-60'
+                                                : 'bg-white border-stone-200 hover:border-amber-300 hover:bg-amber-50/50'} disabled:cursor-not-allowed ${!isOpen && !outOfStock ? 'opacity-60' : ''}`}
+                                    >
+                                        {inCart > 0 && (
+                                            <span className="absolute -top-2 -right-2 min-w-[1.75rem] h-7 px-2 rounded-full bg-amber-600 text-white text-sm font-extrabold flex items-center justify-center shadow">
+                                                {inCart}
+                                            </span>
+                                        )}
+                                        <span className="w-10 h-10 rounded-full bg-amber-100 text-amber-700 flex items-center justify-center mb-1">
+                                            <i className={`fas ${CATEGORY_ICONS[item.category] || 'fa-bread-slice'}`}></i>
+                                        </span>
+                                        <span className="text-sm font-bold text-stone-800 leading-tight line-clamp-2">{item.name}</span>
+                                        <span className="mt-1 text-base font-extrabold text-amber-700">{peso(item.sellingPrice)}</span>
+                                        <StockLabel avail={avail} />
+                                    </button>
+                                );
+                            })}
+                        </div>
+                        {visibleItems.length === 0 && (
+                            filteredItems.length > 0
+                                ? <EmptyState icon="fa-box-open" title="Nothing in stock here" hint={'Turn off "In stock only" to see sold-out products.'} />
+                                : <EmptyState icon="fa-magnifying-glass" title="No products found" hint="Try a different search or category." />
+                        )}
+                    </div>
+                </section>
+
+                {/* ============ Order panel (desktop / large tablet) ============ */}
+                <aside className="hidden lg:flex w-96 flex-shrink-0 bg-white rounded-2xl shadow-sm border border-stone-200 flex-col overflow-hidden">
+                    {orderPanel()}
+                </aside>
+
+                {/* ============ Order bar + drawer (phone / tablet) ============ */}
+                {!drawerOpen && (
+                    <div className={`lg:hidden fixed inset-x-0 ${sidebarHidden ? '' : 'md:left-64'} bottom-0 transition-[left] duration-300 ease-in-out motion-reduce:transition-none z-30 p-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] bg-gradient-to-t from-[#fdfaf5] via-[#fdfaf5]/95 to-transparent`}>
                         <button
-                            onClick={() => store.startShift()}
-                            disabled={store.isStartingShift}
-                            className="h-11 px-5 rounded-xl bg-green-700 hover:bg-green-600 text-white font-bold disabled:opacity-50 active:scale-95 transition"
+                            onClick={() => setDrawerOpen(true)}
+                            className="w-full h-16 rounded-2xl bg-stone-900 text-white shadow-xl flex items-center justify-between px-5 active:scale-[0.98] transition"
                         >
-                            {store.isStartingShift ? 'Starting…' : 'Start Shift'}
+                            <span className="flex items-center gap-3">
+                                <span className="relative">
+                                    <i className="fas fa-basket-shopping text-xl"></i>
+                                    {cartUnits > 0 && (
+                                        <span className="absolute -top-2 -right-3 min-w-[1.4rem] h-[1.4rem] px-1 rounded-full bg-amber-500 text-stone-900 text-xs font-extrabold flex items-center justify-center">
+                                            {cartUnits}
+                                        </span>
+                                    )}
+                                </span>
+                                <span className="font-bold">{cartUnits > 0 ? 'View Order' : 'Order is empty'}</span>
+                            </span>
+                            <span className="text-xl font-extrabold">{peso(cartTotal)}</span>
                         </button>
                     </div>
                 )}
 
-                <div className="flex-1 min-h-0 overflow-y-auto p-3 sm:p-4">
-                    <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-4 gap-3">
-                        {visibleItems.map(item => {
-                            const avail = getAvailable(item.id);
-                            const outOfStock = avail !== null && avail <= 0;
-                            const inCart = cart[item.id] || 0;
-                            return (
+                {drawerOpen && (
+                    <div className="lg:hidden fixed inset-0 z-40 flex items-end justify-center">
+                        <div className="absolute inset-0 bg-black/50" onClick={() => setDrawerOpen(false)}></div>
+                        <div className="relative w-full max-w-xl h-[88vh] bg-white rounded-t-3xl shadow-2xl overflow-hidden">
+                            {orderPanel(() => setDrawerOpen(false))}
+                        </div>
+                    </div>
+                )}
+
+                {/* ============ Quantity picker ============ */}
+                {picker && (
+                    <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center" role="dialog" aria-modal="true">
+                        <div className="absolute inset-0 bg-black/50" onClick={closePicker}></div>
+                        <div className="relative w-full sm:max-w-md bg-white rounded-t-3xl sm:rounded-3xl shadow-2xl p-5 sm:p-6 pb-[max(1.25rem,env(safe-area-inset-bottom))] max-h-[95vh] overflow-y-auto">
+                            <div className="flex items-start justify-between gap-3 mb-4">
+                                <div className="min-w-0">
+                                    <p className="text-[11px] font-bold uppercase tracking-wider text-stone-400">
+                                        {picker.mode === 'cart' ? 'Add to order' : 'Correct shift total'}
+                                    </p>
+                                    <h3 className="text-xl font-extrabold text-stone-900 leading-tight">{picker.item.name}</h3>
+                                    <p className="text-sm text-stone-500 mt-0.5">
+                                        {peso(picker.item.sellingPrice)} each · <StockLabel avail={pickerAvail} />
+                                    </p>
+                                </div>
                                 <button
-                                    key={item.id}
-                                    onClick={() => openPicker(item, 'cart')}
-                                    disabled={!isOpen || outOfStock || avail === null}
-                                    className={`relative flex flex-col items-center justify-between text-center p-3 min-h-[8.5rem] rounded-2xl border transition active:scale-95 ${inCart > 0
-                                        ? 'bg-amber-50 border-amber-400 ring-2 ring-amber-300/50'
-                                        : outOfStock
-                                            ? 'bg-stone-100 border-stone-200 opacity-60'
-                                            : 'bg-white border-stone-200 hover:border-amber-300 hover:bg-amber-50/50'} disabled:cursor-not-allowed ${!isOpen && !outOfStock ? 'opacity-60' : ''}`}
+                                    onClick={closePicker}
+                                    aria-label="Close"
+                                    className="w-10 h-10 -mr-2 -mt-1 rounded-full text-stone-400 hover:bg-stone-100 active:bg-stone-100 flex items-center justify-center"
                                 >
-                                    {inCart > 0 && (
-                                        <span className="absolute -top-2 -right-2 min-w-[1.75rem] h-7 px-2 rounded-full bg-amber-600 text-white text-sm font-extrabold flex items-center justify-center shadow">
-                                            {inCart}
-                                        </span>
-                                    )}
-                                    <span className="w-10 h-10 rounded-full bg-amber-100 text-amber-700 flex items-center justify-center mb-1">
-                                        <i className={`fas ${CATEGORY_ICONS[item.category] || 'fa-bread-slice'}`}></i>
-                                    </span>
-                                    <span className="text-sm font-bold text-stone-800 leading-tight line-clamp-2">{item.name}</span>
-                                    <span className="mt-1 text-base font-extrabold text-amber-700">{peso(item.sellingPrice)}</span>
-                                    <StockLabel avail={avail} />
+                                    <i className="fas fa-xmark text-lg"></i>
                                 </button>
-                            );
-                        })}
-                    </div>
-                    {visibleItems.length === 0 && (
-                        filteredItems.length > 0
-                            ? <EmptyState icon="fa-box-open" title="Nothing in stock here" hint={'Turn off "In stock only" to see sold-out products.'} />
-                            : <EmptyState icon="fa-magnifying-glass" title="No products found" hint="Try a different search or category." />
-                    )}
-                </div>
-            </section>
-
-            {/* ============ Order panel (desktop / large tablet) ============ */}
-            <aside className="hidden lg:flex w-96 flex-shrink-0 bg-white rounded-2xl shadow-sm border border-stone-200 flex-col overflow-hidden">
-                {orderPanel()}
-            </aside>
-
-            {/* ============ Order bar + drawer (phone / tablet) ============ */}
-            {!drawerOpen && (
-                <div className={`lg:hidden fixed inset-x-0 ${sidebarHidden ? '' : 'md:left-64'} bottom-0 transition-[left] duration-300 ease-in-out motion-reduce:transition-none z-30 p-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] bg-gradient-to-t from-[#fdfaf5] via-[#fdfaf5]/95 to-transparent`}>
-                    <button
-                        onClick={() => setDrawerOpen(true)}
-                        className="w-full h-16 rounded-2xl bg-stone-900 text-white shadow-xl flex items-center justify-between px-5 active:scale-[0.98] transition"
-                    >
-                        <span className="flex items-center gap-3">
-                            <span className="relative">
-                                <i className="fas fa-basket-shopping text-xl"></i>
-                                {cartUnits > 0 && (
-                                    <span className="absolute -top-2 -right-3 min-w-[1.4rem] h-[1.4rem] px-1 rounded-full bg-amber-500 text-stone-900 text-xs font-extrabold flex items-center justify-center">
-                                        {cartUnits}
-                                    </span>
-                                )}
-                            </span>
-                            <span className="font-bold">{cartUnits > 0 ? 'View Order' : 'Order is empty'}</span>
-                        </span>
-                        <span className="text-xl font-extrabold">{peso(cartTotal)}</span>
-                    </button>
-                </div>
-            )}
-
-            {drawerOpen && (
-                <div className="lg:hidden fixed inset-0 z-40 flex items-end justify-center">
-                    <div className="absolute inset-0 bg-black/50" onClick={() => setDrawerOpen(false)}></div>
-                    <div className="relative w-full max-w-xl h-[88vh] bg-white rounded-t-3xl shadow-2xl overflow-hidden">
-                        {orderPanel(() => setDrawerOpen(false))}
-                    </div>
-                </div>
-            )}
-
-            {/* ============ Quantity picker ============ */}
-            {picker && (
-                <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center" role="dialog" aria-modal="true">
-                    <div className="absolute inset-0 bg-black/50" onClick={closePicker}></div>
-                    <div className="relative w-full sm:max-w-md bg-white rounded-t-3xl sm:rounded-3xl shadow-2xl p-5 sm:p-6 pb-[max(1.25rem,env(safe-area-inset-bottom))] max-h-[95vh] overflow-y-auto">
-                        <div className="flex items-start justify-between gap-3 mb-4">
-                            <div className="min-w-0">
-                                <p className="text-[11px] font-bold uppercase tracking-wider text-stone-400">
-                                    {picker.mode === 'cart' ? 'Add to order' : 'Correct shift total'}
-                                </p>
-                                <h3 className="text-xl font-extrabold text-stone-900 leading-tight">{picker.item.name}</h3>
-                                <p className="text-sm text-stone-500 mt-0.5">
-                                    {peso(picker.item.sellingPrice)} each · <StockLabel avail={pickerAvail} />
-                                </p>
                             </div>
-                            <button
-                                onClick={closePicker}
-                                aria-label="Close"
-                                className="w-10 h-10 -mr-2 -mt-1 rounded-full text-stone-400 hover:bg-stone-100 active:bg-stone-100 flex items-center justify-center"
-                            >
-                                <i className="fas fa-xmark text-lg"></i>
-                            </button>
-                        </div>
 
-                        {/* Stepper + manual entry */}
-                        <div className="flex items-center justify-center gap-3 mb-5">
-                            <button
-                                onClick={() => setPickerQty(pickerQty - 1)}
-                                disabled={pickerQty <= 0}
-                                aria-label="Decrease"
-                                className="w-16 h-16 rounded-2xl bg-stone-100 text-stone-700 active:scale-95 transition disabled:opacity-30"
-                            >
-                                <i className="fas fa-minus text-xl"></i>
-                            </button>
-                            <input
-                                ref={qtyRef}
-                                type="text"
-                                inputMode="numeric"
-                                pattern="[0-9]*"
-                                aria-label="Quantity"
-                                value={qtyInput}
-                                onChange={e => {
-                                    const digits = e.target.value.replace(/\D/g, '').slice(0, 4);
-                                    if (digits === '') { setQtyInput(''); return; }
-                                    setPickerQty(parseInt(digits, 10));
-                                }}
-                                onFocus={e => e.target.select()}
-                                onKeyDown={e => {
-                                    if (e.key === 'Enter') confirmPicker();
-                                    if (e.key === 'Escape') closePicker();
-                                }}
-                                className="w-28 h-16 text-center text-4xl font-extrabold text-stone-900 bg-amber-50 border-2 border-amber-400 rounded-2xl focus:outline-none focus:ring-4 focus:ring-amber-200"
-                                placeholder="0"
-                            />
-                            <button
-                                onClick={() => setPickerQty(pickerQty + 1)}
-                                disabled={pickerQty >= pickerAvail}
-                                aria-label="Increase"
-                                className="w-16 h-16 rounded-2xl bg-stone-100 text-stone-700 active:scale-95 transition disabled:opacity-30"
-                            >
-                                <i className="fas fa-plus text-xl"></i>
-                            </button>
-                        </div>
-
-                        {/* Preset quantities */}
-                        <p className="text-[11px] font-bold uppercase tracking-wider text-stone-400 mb-2">Quick quantity</p>
-                        <div className="grid grid-cols-4 gap-2 mb-6">
-                            {PRESET_QTYS.map(n => (
+                            {/* Stepper + manual entry */}
+                            <div className="flex items-center justify-center gap-3 mb-5">
                                 <button
-                                    key={n}
-                                    onClick={() => setPickerQty(n)}
-                                    disabled={n > pickerAvail}
-                                    className={`h-12 rounded-xl text-lg font-bold transition active:scale-95 disabled:opacity-30 ${pickerQty === n
-                                        ? 'bg-amber-600 text-white shadow'
-                                        : 'bg-white border border-stone-200 text-stone-700 hover:bg-amber-50'}`}
+                                    onClick={() => setPickerQty(pickerQty - 1)}
+                                    disabled={pickerQty <= 0}
+                                    aria-label="Decrease"
+                                    className="w-16 h-16 rounded-2xl bg-stone-100 text-stone-700 active:scale-95 transition disabled:opacity-30"
                                 >
-                                    {n}
+                                    <i className="fas fa-minus text-xl"></i>
                                 </button>
-                            ))}
-                        </div>
+                                <input
+                                    ref={qtyRef}
+                                    type="text"
+                                    inputMode="numeric"
+                                    pattern="[0-9]*"
+                                    aria-label="Quantity"
+                                    value={qtyInput}
+                                    onChange={e => {
+                                        const digits = e.target.value.replace(/\D/g, '').slice(0, 4);
+                                        if (digits === '') { setQtyInput(''); return; }
+                                        setPickerQty(parseInt(digits, 10));
+                                    }}
+                                    onFocus={e => e.target.select()}
+                                    onKeyDown={e => {
+                                        if (e.key === 'Enter') confirmPicker();
+                                        if (e.key === 'Escape') closePicker();
+                                    }}
+                                    className="w-28 h-16 text-center text-4xl font-extrabold text-stone-900 bg-amber-50 border-2 border-amber-400 rounded-2xl focus:outline-none focus:ring-4 focus:ring-amber-200"
+                                    placeholder="0"
+                                />
+                                <button
+                                    onClick={() => setPickerQty(pickerQty + 1)}
+                                    disabled={pickerQty >= pickerAvail}
+                                    aria-label="Increase"
+                                    className="w-16 h-16 rounded-2xl bg-stone-100 text-stone-700 active:scale-95 transition disabled:opacity-30"
+                                >
+                                    <i className="fas fa-plus text-xl"></i>
+                                </button>
+                            </div>
 
-                        <button
-                            onClick={confirmPicker}
-                            disabled={picker.mode === 'cart' && pickerQty === 0 && !cart[picker.item.id]}
-                            className={`w-full h-14 rounded-2xl text-lg font-extrabold text-white shadow-lg active:scale-[0.98] transition disabled:opacity-40 ${pickerQty === 0 ? 'bg-red-600' : 'bg-amber-700 hover:bg-amber-600'}`}
-                        >
-                            {pickerQty === 0
-                                ? (picker.mode === 'cart' ? 'Remove from order' : 'Remove from shift sales')
-                                : picker.mode === 'cart'
-                                    ? `${cart[picker.item.id] ? 'Update' : 'Add'} · ${peso(pickerQty * picker.item.sellingPrice)}`
-                                    : `Save · ${peso(pickerQty * picker.item.sellingPrice)}`}
-                        </button>
+                            {/* Preset quantities */}
+                            <p className="text-[11px] font-bold uppercase tracking-wider text-stone-400 mb-2">Quick quantity</p>
+                            <div className="grid grid-cols-4 gap-2 mb-6">
+                                {PRESET_QTYS.map(n => (
+                                    <button
+                                        key={n}
+                                        onClick={() => setPickerQty(n)}
+                                        disabled={n > pickerAvail}
+                                        className={`h-12 rounded-xl text-lg font-bold transition active:scale-95 disabled:opacity-30 ${pickerQty === n
+                                            ? 'bg-amber-600 text-white shadow'
+                                            : 'bg-white border border-stone-200 text-stone-700 hover:bg-amber-50'}`}
+                                    >
+                                        {n}
+                                    </button>
+                                ))}
+                            </div>
+
+                            <button
+                                onClick={confirmPicker}
+                                disabled={picker.mode === 'cart' && pickerQty === 0 && !cart[picker.item.id]}
+                                className={`w-full h-14 rounded-2xl text-lg font-extrabold text-white shadow-lg active:scale-[0.98] transition disabled:opacity-40 ${pickerQty === 0 ? 'bg-red-600' : 'bg-amber-700 hover:bg-amber-600'}`}
+                            >
+                                {pickerQty === 0
+                                    ? (picker.mode === 'cart' ? 'Remove from order' : 'Remove from shift sales')
+                                    : picker.mode === 'cart'
+                                        ? `${cart[picker.item.id] ? 'Update' : 'Add'} · ${peso(pickerQty * picker.item.sellingPrice)}`
+                                        : `Save · ${peso(pickerQty * picker.item.sellingPrice)}`}
+                            </button>
+                        </div>
                     </div>
-                </div>
-            )}
+                )}
+            </div>
+
+            <ActivityLogPanel store={store} modules={['sales']} title="Counter activity log" className="mt-4 lg:mt-6" />
         </div>
     );
 };

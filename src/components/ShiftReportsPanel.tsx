@@ -114,11 +114,22 @@ export const ShiftReportsPanel: React.FC<ShiftReportsPanelProps> = ({ store }) =
             },
         });
 
-        const finalY = (doc as any).lastAutoTable.finalY + 10;
+        const pageHeight = doc.internal.pageSize.height;
+        const summaryHeight = 35;
+        const footerSpace = 15; // keep clear of the "Generated on" footer at pageHeight - 10
+
+        let finalY = (doc as any).lastAutoTable.finalY + 10;
+
+        // Not enough room left under the table? Put the summary on a new page
+        // instead of letting it run off the bottom / under the footer.
+        if (finalY + summaryHeight > pageHeight - footerSpace) {
+            doc.addPage();
+            finalY = 20;
+        }
 
         // Summary Section
         doc.setFillColor(250, 250, 245);
-        doc.roundedRect(14, finalY, 182, 35, 3, 3, 'F');
+        doc.roundedRect(14, finalY, 182, summaryHeight, 3, 3, 'F');
 
         doc.setFontSize(11);
         doc.setFont('helvetica', 'bold');
@@ -150,7 +161,6 @@ export const ShiftReportsPanel: React.FC<ShiftReportsPanelProps> = ({ store }) =
         doc.setTextColor(150, 150, 150);
         doc.setFontSize(8);
         doc.setFont('helvetica', 'italic');
-        const pageHeight = doc.internal.pageSize.height;
         doc.text(`Generated on ${new Date().toLocaleString('en-PH', { timeZone: 'Asia/Manila' })}`, 105, pageHeight - 10, { align: 'center' });
 
         // Save
